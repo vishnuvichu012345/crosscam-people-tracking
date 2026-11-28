@@ -44,10 +44,12 @@ perf_data = None
 measure_latency = False
 
 MAX_DISPLAY_LEN=64
-PGIE_CLASS_ID_VEHICLE = 0
-PGIE_CLASS_ID_BICYCLE = 1
-PGIE_CLASS_ID_PERSON = 2
-PGIE_CLASS_ID_ROADSIGN = 3
+# PGIE_CLASS_ID_VEHICLE = 0
+# PGIE_CLASS_ID_BICYCLE = 1
+PGIE_CLASS_ID_PERSON = 0
+PGIE_CLASS_ID_BAG = 1
+PGIE_CLASS_ID_FACE = 2
+# PGIE_CLASS_ID_ROADSIGN = 3
 MUXER_OUTPUT_WIDTH=1920
 MUXER_OUTPUT_HEIGHT=1080
 MUXER_BATCH_TIMEOUT_USEC = 33000
@@ -97,12 +99,7 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
         frame_number=frame_meta.frame_num
         l_obj=frame_meta.obj_meta_list
         num_rects = frame_meta.num_obj_meta
-        obj_counter = {
-        PGIE_CLASS_ID_VEHICLE:0,
-        PGIE_CLASS_ID_PERSON:0,
-        PGIE_CLASS_ID_BICYCLE:0,
-        PGIE_CLASS_ID_ROADSIGN:0
-        }
+        obj_counter = {PGIE_CLASS_ID_PERSON: 0}
         while l_obj is not None:
             try: 
                 # Casting l_obj.data to pyds.NvDsObjectMeta
@@ -115,8 +112,7 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
             except StopIteration:
                 break
         if not silent:
-            print("Frame Number=", frame_number, "Number of Objects=",num_rects,"Vehicle_count=",obj_counter[PGIE_CLASS_ID_VEHICLE],"Person_count=",obj_counter[PGIE_CLASS_ID_PERSON])
-
+            print("Frame Number=", frame_number, "Number of Objects=", num_rects, "Person_count=", obj_counter[PGIE_CLASS_ID_PERSON])
         # Update frame rate through this probe
         stream_index = "stream{0}".format(frame_meta.pad_index)
         global perf_data
@@ -345,7 +341,7 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     elif requested_pgie == "nvinfer" and config != None:
         pgie.set_property('config-file-path', config)
     else:
-        pgie.set_property('config-file-path', "dstest3_pgie_config.txt")
+        pgie.set_property('config-file-path', "configs/peoplenet_pgie_config.txt")
     pgie_batch_size=pgie.get_property("batch-size")
     if(pgie_batch_size != number_sources):
         print("WARNING: Overriding infer-config batch-size",pgie_batch_size," with number of sources ", number_sources," \n")

@@ -1,0 +1,22 @@
+[property]
+gpu-id=0
+net-scale-factor=0.00392156862745098
+model-color-format=0
+onnx-file=/workspace/models/peoplenet/resnet34_peoplenet.onnx
+model-engine-file=/workspace/models/peoplenet/resnet34_peoplenet.onnx_b4_gpu0_fp16.engine
+labelfile-path=/workspace/models/peoplenet/labels.txt
+infer-dims=3;544;960
+batch-size=4
+network-mode=2
+num-detected-classes=3
+interval=0
+gie-unique-id=1
+cluster-mode=2
+output-blob-names=output_bbox/BiasAdd:0;output_cov/Sigmoid:0
+# keep only "person" (class 0); drop bag (1) and face (2)
+filter-out-class-ids=1;2
+
+[class-attrs-all]
+pre-cluster-threshold=0.4
+nms-iou-threshold=0.5
+topk=50
