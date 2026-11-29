@@ -34,6 +34,9 @@ import platform
 from common.platform_info import PlatformInfo
 from common.bus_call import bus_call
 from common.FPS import PERF_DATA
+import ctypes
+
+import numpy as np
 
 import pyds
 
@@ -62,6 +65,28 @@ pgie_classes_str= ["Vehicle", "TwoWheeler", "Person","RoadSign"]
 
 # pgie_src_pad_buffer_probe  will extract metadata received on tiler sink pad
 # and update params for drawing rectangle, object information etc.
+
+
+
+last_embedding = {}
+
+def get_embedding(obj_meta):
+    l_user = obj_meta.obj_user_meta_list
+    while l_user is not None:
+        user_meta = pyds.NvDsUserMeta.cast(l_user.data)
+        if user_meta.base_meta.meta_type == pyds.NvDsMetaType.NVDSINFER_TENSOR_OUTPUT_META:
+            tensor_meta = pyds.NvDsInferTensorMeta.cast(user_meta.user_meta_data)
+            layer = pyds.get_nvds_LayerInfo(tensor_meta, 0)
+            ptr = ctypes.cast(pyds.get_ptr(layer.buffer), ctypes.POINTER(ctypes.c_float))
+            emb = np.ctypeslib.as_array(ptr, shape=(layer.inferDims.numElements,)).copy()
+            return emb / (np.linalg.norm(emb) + 1e-6)
+        try:
+            l_user = l_user.next
+        except StopIteration:
+            break
+    return None
+
+
 def pgie_src_pad_buffer_probe(pad,info,u_data):
     frame_number=0
     num_rects=0
@@ -105,6 +130,17 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
                 # Casting l_obj.data to pyds.NvDsObjectMeta
                 obj_meta=pyds.NvDsObjectMeta.cast(l_obj.data)
                 obj_meta.text_params.display_text = f"Cam{frame_meta.pad_index} ID{obj_meta.object_id}"
+                
+                if frame_number % 30 == 0:
+                    emb = get_embedding(obj_meta)
+                else:
+                    emb = None
+                if emb is not None:
+                    key = (frame_meta.pad_index, obj_meta.object_id)
+                    if key in last_embedding:
+                        sim = float(np.dot(emb, last_embedding[key]))
+                        print(f"Cam{key[0]} ID{key[1]}: dim={emb.shape[0]} similarity_to_previous={sim:.2f}")
+                    last_embedding[key] = emb
             except StopIteration:
                 break
             obj_counter[obj_meta.class_id] += 1
@@ -281,6 +317,11 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     tracker.set_property('gpu-id', 0)
     tracker.set_property('ll-lib-file', '/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so')
     tracker.set_property('ll-config-file', 'configs/config_tracker_NvDCF_perf.yml')
+    
+    sgie = Gst.ElementFactory.make("nvinfer", "reid-inference")
+    if not sgie:
+        sys.stderr.write(" Unable to create reid sgie \n")
+    sgie.set_property('config-file-path', "configs/reid_sgie_config.txt")
 
     if not pgie:
         sys.stderr.write(" Unable to create pgie :  %s\n" % requested_pgie)
@@ -341,8 +382,8 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
         print("At least one of the sources is live")
         streammux.set_property('live-source', 1)
 
-    streammux.set_property('width', 1920)
-    streammux.set_property('height', 1080)
+    streammux.set_property('width', 1280)
+    streammux.set_property('height', 720)
     streammux.set_property('batch-size', number_sources)
     streammux.set_property('batched-push-timeout', MUXER_BATCH_TIMEOUT_USEC)
     if requested_pgie == "nvinferserver" and config != None:
@@ -367,11 +408,14 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
         tiler.set_property("compute-hw", 2)
     else:
         tiler.set_property("compute-hw", 1)
-    sink.set_property("qos",0)
+    sink.set_property("sync", 0) #The window then shows frames as soon as they're processed instead of matching timestamps.
+    #     sink.set_property("qos",0) this window will show the frames as soon as they are processed instead of matching timestamps. This is useful for live sources, but can cause issues with file sources.
 
+    
     print("Adding elements to Pipeline \n")
     pipeline.add(pgie)
     pipeline.add(tracker)
+    pipeline.add(sgie)
     if nvdslogger:
         pipeline.add(nvdslogger)
     pipeline.add(tiler)
@@ -383,7 +427,8 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     streammux.link(queue1)
     queue1.link(pgie)
     pgie.link(tracker)
-    tracker.link(queue2)
+    tracker.link(sgie)
+    sgie.link(queue2)
     if nvdslogger:
         queue2.link(nvdslogger)
         nvdslogger.link(tiler)
@@ -401,7 +446,7 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     bus = pipeline.get_bus()
     bus.add_signal_watch()
     bus.connect ("message", bus_call, loop)
-    pgie_src_pad=tracker.get_static_pad("src")
+    pgie_src_pad = sgie.get_static_pad("src")
     if not pgie_src_pad:
         sys.stderr.write(" Unable to get src pad \n")
     else:
