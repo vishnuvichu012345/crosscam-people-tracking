@@ -104,6 +104,7 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
             try: 
                 # Casting l_obj.data to pyds.NvDsObjectMeta
                 obj_meta=pyds.NvDsObjectMeta.cast(l_obj.data)
+                obj_meta.text_params.display_text = f"Cam{frame_meta.pad_index} ID{obj_meta.object_id}"
             except StopIteration:
                 break
             obj_counter[obj_meta.class_id] += 1
@@ -270,6 +271,16 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
         pgie = Gst.ElementFactory.make("nvinfer", "primary-inference")
     else:
         pgie = Gst.ElementFactory.make("nvinfer", "primary-inference")
+        
+    print("Creating nvtracker \n ")
+    tracker = Gst.ElementFactory.make("nvtracker", "tracker")
+    if not tracker:
+        sys.stderr.write(" Unable to create tracker \n")
+    tracker.set_property('tracker-width', 960)
+    tracker.set_property('tracker-height', 544)
+    tracker.set_property('gpu-id', 0)
+    tracker.set_property('ll-lib-file', '/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so')
+    tracker.set_property('ll-config-file', 'configs/config_tracker_NvDCF_perf.yml')
 
     if not pgie:
         sys.stderr.write(" Unable to create pgie :  %s\n" % requested_pgie)
@@ -360,6 +371,7 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
 
     print("Adding elements to Pipeline \n")
     pipeline.add(pgie)
+    pipeline.add(tracker)
     if nvdslogger:
         pipeline.add(nvdslogger)
     pipeline.add(tiler)
@@ -370,7 +382,8 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     print("Linking elements in the Pipeline \n")
     streammux.link(queue1)
     queue1.link(pgie)
-    pgie.link(queue2)
+    pgie.link(tracker)
+    tracker.link(queue2)
     if nvdslogger:
         queue2.link(nvdslogger)
         nvdslogger.link(tiler)
@@ -388,7 +401,7 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     bus = pipeline.get_bus()
     bus.add_signal_watch()
     bus.connect ("message", bus_call, loop)
-    pgie_src_pad=pgie.get_static_pad("src")
+    pgie_src_pad=tracker.get_static_pad("src")
     if not pgie_src_pad:
         sys.stderr.write(" Unable to get src pad \n")
     else:
