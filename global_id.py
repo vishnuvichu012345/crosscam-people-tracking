@@ -1,18 +1,20 @@
-import time
 import numpy as np
 
 
 class GlobalIDManager:
     """Assigns the same global ID to the same person across cameras using ReID embeddings."""
 
-    def __init__(self, match_threshold=0.6, max_age_sec=120.0, ema_alpha=0.9, visible_sec=1.0):
-        self.match_threshold = match_threshold  # min cosine similarity to call it the same person
-        self.max_age_sec = max_age_sec          # forget people not seen for this long
-        self.ema_alpha = ema_alpha              # how much of the old average embedding to keep
-        self.visible_sec = visible_sec          # "still visible" window for the same-camera rule
-        self.gallery = {}                       # gid -> {"emb", "last_seen", "last_cam", "cams"}
-        self.track_to_gid = {}                  # (cam, track_id) -> gid
-        self.journey = []                       # (gid, cam, time) when a person enters a camera
+    def __init__(self, match_threshold=0.6, max_age_sec=120.0, ema_alpha=0.9,
+                 visible_sec=1.0, debug=False):
+        self.match_threshold = match_threshold
+        self.max_age_sec = max_age_sec
+        self.ema_alpha = ema_alpha
+        self.visible_sec = visible_sec
+        self.debug = debug
+        self.gallery = {}        # gid -> {"emb", "last_seen", "last_cam", "cams"}
+        self.track_to_gid = {}   # (cam, track_id) -> gid
+        self.journey = []        # (gid, cam, time) when a person enters a camera
+        self.decisions = []      # debug lines explaining each new-track decision
         self.next_gid = 1
 
     def _forget_old(self, now):
@@ -27,12 +29,10 @@ class GlobalIDManager:
         self.gallery[gid] = {"emb": emb.copy(), "last_seen": now, "last_cam": cam, "cams": {cam}}
         return gid
 
-    def update(self, cam, track_id, emb, now=None):
-        """Call with a normalized embedding for (camera, local track). Returns the global ID."""
-        now = time.time() if now is None else now
+    def update(self, cam, track_id, emb, now):
         key = (cam, track_id)
 
-        # 1. Known track: keep its global ID and refine the person's average embedding
+        # Known track: keep its global ID, refine the average embedding
         if key in self.track_to_gid:
             gid = self.track_to_gid[key]
             p = self.gallery[gid]
@@ -41,30 +41,39 @@ class GlobalIDManager:
             p["last_seen"], p["last_cam"] = now, cam
             return gid
 
-        # 2. New track: compare with everyone in the gallery
+        # New track: score it against everyone in the gallery
         self._forget_old(now)
-        best_gid, best_sim = None, -1.0
+        candidates = []
+        skipped = []
         for gid, p in self.gallery.items():
-            # same-camera rule: someone still visible in this camera can't be this new track
             if p["last_cam"] == cam and now - p["last_seen"] < self.visible_sec:
+                skipped.append(gid)          # same-camera rule
                 continue
-            sim = float(np.dot(emb, p["emb"]))
-            if sim > best_sim:
-                best_gid, best_sim = gid, sim
+            candidates.append((float(np.dot(emb, p["emb"])), gid))
+        candidates.sort(reverse=True)
+        best_sim, best_gid = candidates[0] if candidates else (-1.0, None)
 
-        # 3. Match or create
         if best_gid is not None and best_sim >= self.match_threshold:
             gid = best_gid
             p = self.gallery[gid]
             p["last_seen"], p["last_cam"] = now, cam
             p["cams"].add(cam)
+            decision = "MATCH"
         else:
             gid = self._new_person(emb, cam, now)
+            decision = "NEW  "
 
         self.track_to_gid[key] = gid
         self.journey.append((gid, cam, now))
+
+        if self.debug:
+            top = ", ".join(f"G{g}:{s:.2f}" for s, g in candidates[:3]) or "nobody to compare"
+            skip = f"  skipped(same cam): {skipped}" if skipped else ""
+            line = (f"[t={now:6.1f}s] Cam{cam} T{track_id} -> {decision} G{gid}"
+                    f"   top: {top}{skip}")
+            print(line)
+            self.decisions.append(line)
         return gid
 
     def get_gid(self, cam, track_id):
-        """Global ID for a track, or None if it has no embedding yet."""
         return self.track_to_gid.get((cam, track_id))

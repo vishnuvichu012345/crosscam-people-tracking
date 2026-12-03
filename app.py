@@ -35,16 +35,20 @@ from common.platform_info import PlatformInfo
 from common.bus_call import bus_call
 from common.FPS import PERF_DATA
 import ctypes
+from global_id import GlobalIDManager
 
 import numpy as np
 
 import pyds
+import csv
 
 no_display = False
 silent = False
 file_loop = False
 perf_data = None
 measure_latency = False
+debug_mode = False
+csv_writer = None
 
 MAX_DISPLAY_LEN=64
 # PGIE_CLASS_ID_VEHICLE = 0
@@ -56,8 +60,8 @@ PGIE_CLASS_ID_FACE = 2
 MUXER_OUTPUT_WIDTH=1920
 MUXER_OUTPUT_HEIGHT=1080
 MUXER_BATCH_TIMEOUT_USEC = 33000
-TILED_OUTPUT_WIDTH=1280
-TILED_OUTPUT_HEIGHT=720
+TILED_OUTPUT_WIDTH=1920
+TILED_OUTPUT_HEIGHT=1080
 GST_CAPS_FEATURES_NVMM="memory:NVMM"
 OSD_PROCESS_MODE= 0
 OSD_DISPLAY_TEXT= 1
@@ -69,6 +73,14 @@ pgie_classes_str= ["Vehicle", "TwoWheeler", "Person","RoadSign"]
 
 
 last_embedding = {}
+
+gid_manager = GlobalIDManager(match_threshold=0.6)
+
+def gid_color(gid):
+    """A stable, distinct color for each global ID (r, g, b in 0-1)."""
+    rng = np.random.default_rng(gid)
+    r, g, b = rng.uniform(0.3, 1.0, size=3)
+    return float(r), float(g), float(b)
 
 def get_embedding(obj_meta):
     l_user = obj_meta.obj_user_meta_list
@@ -125,22 +137,60 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
         l_obj=frame_meta.obj_meta_list
         num_rects = frame_meta.num_obj_meta
         obj_counter = {PGIE_CLASS_ID_PERSON: 0}
+        display_meta = pyds.nvds_acquire_display_meta_from_pool(batch_meta)
+        display_meta.num_labels = 1
+        txt = display_meta.text_params[0]
+        txt.display_text = f"Camera {frame_meta.pad_index}   t={frame_meta.buf_pts / 1e9:.1f}s"
+        txt.x_offset = 20
+        txt.y_offset = 20
+        txt.font_params.font_name = "Serif"
+        txt.font_params.font_size = 20
+        txt.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
+        txt.set_bg_clr = 1
+        txt.text_bg_clr.set(0.0, 0.0, 0.0, 0.6)
+        pyds.nvds_add_display_meta_to_frame(frame_meta, display_meta)
         while l_obj is not None:
             try: 
                 # Casting l_obj.data to pyds.NvDsObjectMeta
-                obj_meta=pyds.NvDsObjectMeta.cast(l_obj.data)
-                obj_meta.text_params.display_text = f"Cam{frame_meta.pad_index} ID{obj_meta.object_id}"
-                
-                if frame_number % 30 == 0:
-                    emb = get_embedding(obj_meta)
-                else:
-                    emb = None
+                obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
+                cam = frame_meta.pad_index
+                track_id = obj_meta.object_id
+                now = frame_meta.buf_pts / 1e9   # video time in seconds
+
+                emb = get_embedding(obj_meta)
                 if emb is not None:
-                    key = (frame_meta.pad_index, obj_meta.object_id)
-                    if key in last_embedding:
-                        sim = float(np.dot(emb, last_embedding[key]))
-                        print(f"Cam{key[0]} ID{key[1]}: dim={emb.shape[0]} similarity_to_previous={sim:.2f}")
-                    last_embedding[key] = emb
+                    gid = gid_manager.update(cam, track_id, emb, now)
+                else:
+                    gid = gid_manager.get_gid(cam, track_id)
+
+                rect = obj_meta.rect_params
+                tp = obj_meta.text_params
+                if gid is not None:
+                    r, g, b = gid_color(gid)
+                    rect.border_color.set(r, g, b, 1.0)
+                    rect.border_width = 3
+                    tp.display_text = f"G{gid}" if not debug_mode else f"G{gid} c{cam}:T{track_id}"
+                    tp.set_bg_clr = 1
+                    tp.text_bg_clr.set(r, g, b, 0.85)
+                    tp.font_params.font_color.set(0.0, 0.0, 0.0, 1.0)
+                else:
+                    rect.border_color.set(0.6, 0.6, 0.6, 1.0)
+                    rect.border_width = 1
+                    tp.display_text = "" if not debug_mode else f"? c{cam}:T{track_id}"
+                    tp.set_bg_clr = 0
+                    tp.font_params.font_color.set(1.0, 1.0, 1.0, 1.0)
+                tp.font_params.font_name = "Serif"
+                tp.font_params.font_size = 16
+                tp.x_offset = int(max(0, rect.left))
+                tp.y_offset = int(max(0, rect.top - 32))
+
+                if csv_writer:
+                    csv_writer.writerow([frame_number, f"{now:.2f}", cam, track_id,
+                                         gid if gid is not None else "",
+                                         int(rect.left), int(rect.top),
+                                         int(rect.width), int(rect.height),
+                                         1 if emb is not None else 0])
+                
             except StopIteration:
                 break
             obj_counter[obj_meta.class_id] += 1
@@ -148,7 +198,7 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
                 l_obj=l_obj.next
             except StopIteration:
                 break
-        if not silent:
+        if not silent and frame_number % 30 == 0:
             print("Frame Number=", frame_number, "Number of Objects=", num_rects, "Person_count=", obj_counter[PGIE_CLASS_ID_PERSON])
         # Update frame rate through this probe
         stream_index = "stream{0}".format(frame_meta.pad_index)
@@ -247,6 +297,14 @@ def create_source_bin(index,uri):
 def main(args, requested_pgie=None, config=None, disable_probe=False):
     global perf_data
     perf_data = PERF_DATA(len(args))
+    global csv_writer
+    gid_manager.debug = debug_mode
+    csv_file = None
+    if debug_mode:
+        csv_file = open("/workspace/outputs/tracks.csv", "w", newline="")
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow(["frame", "time_s", "cam", "track_id", "gid",
+                             "left", "top", "width", "height", "has_embedding"])
 
     number_sources=len(args)
 
@@ -398,8 +456,8 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     if(pgie_batch_size != number_sources):
         print("WARNING: Overriding infer-config batch-size",pgie_batch_size," with number of sources ", number_sources," \n")
         pgie.set_property("batch-size",number_sources)
-    tiler_rows=int(math.sqrt(number_sources))
-    tiler_columns=int(math.ceil((1.0*number_sources)/tiler_rows))
+    tiler_rows = int(math.ceil(math.sqrt(number_sources)))
+    tiler_columns = int(math.ceil(number_sources / tiler_rows))
     tiler.set_property("rows",tiler_rows)
     tiler.set_property("columns",tiler_columns)
     tiler.set_property("width", TILED_OUTPUT_WIDTH)
@@ -408,7 +466,9 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
         tiler.set_property("compute-hw", 2)
     else:
         tiler.set_property("compute-hw", 1)
-    sink.set_property("sync", 0) #The window then shows frames as soon as they're processed instead of matching timestamps.
+    sink.set_property("qos", 0)
+    sink.set_property("sync", 1 if (realtime and not no_display) else 0)
+    # sink.set_property("sync", 0) #The window then shows frames as soon as they're processed instead of matching timestamps.
     #     sink.set_property("qos",0) this window will show the frames as soon as they are processed instead of matching timestamps. This is useful for live sources, but can cause issues with file sources.
 
     
@@ -438,8 +498,37 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     queue3.link(nvvidconv)
     nvvidconv.link(queue4)
     queue4.link(nvosd)
-    nvosd.link(queue5)
-    queue5.link(sink)   
+    tee = Gst.ElementFactory.make("tee", "output-tee")
+    pipeline.add(tee)
+    nvosd.link(tee)
+
+    # Branch 1: display (or fakesink with --no-display)
+    tee.link(queue5)
+    queue5.link(sink)
+
+    # Branch 2: save to MP4
+    if output_path:
+        print(f"Saving output video to {output_path}\n")
+        q_enc = Gst.ElementFactory.make("queue", "queue-encode")
+        conv_enc = Gst.ElementFactory.make("nvvideoconvert", "convert-encode")
+        caps_enc = Gst.ElementFactory.make("capsfilter", "caps-encode")
+        caps_enc.set_property("caps", Gst.Caps.from_string("video/x-raw(memory:NVMM), format=I420"))
+        encoder = Gst.ElementFactory.make("nvv4l2h264enc", "h264-encoder")
+        encoder.set_property("bitrate", 8000000)
+        parser = Gst.ElementFactory.make("h264parse", "h264-parser")
+        muxer = Gst.ElementFactory.make("qtmux", "mp4-muxer")
+        filesink = Gst.ElementFactory.make("filesink", "file-sink")
+        filesink.set_property("location", output_path)
+        filesink.set_property("sync", 0)
+        for el in (q_enc, conv_enc, caps_enc, encoder, parser, muxer, filesink):
+            pipeline.add(el)
+        tee.link(q_enc)
+        q_enc.link(conv_enc)
+        conv_enc.link(caps_enc)
+        caps_enc.link(encoder)
+        encoder.link(parser)
+        parser.link(muxer)
+        muxer.link(filesink)  
 
     # create an event loop and feed gstreamer bus mesages to it
     loop = GLib.MainLoop()
@@ -477,6 +566,14 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
         pass
     # cleanup
     print("Exiting app\n")
+    print("\n=== Cross-camera journeys ===")
+    journeys = {}
+    for gid, cam, t in gid_manager.journey:
+        journeys.setdefault(gid, []).append(f"Cam{cam}@{t:.1f}s")
+    for gid in sorted(journeys):
+        print(f"G{gid}: " + " -> ".join(journeys[gid]))
+    if csv_file:
+        csv_file.close()
     pipeline.set_state(Gst.State.NULL)
 
 def parse_args():
@@ -535,6 +632,26 @@ def parse_args():
         dest='silent',
         help="Disable verbose output",
     )
+    
+    parser.add_argument(
+        "--realtime",
+        action="store_true",
+        default=False,
+        help="Play at the video's real speed instead of as fast as possible",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        metavar="out.mp4",
+        help="Save the annotated video to this MP4 file",
+    )
+    
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="Print matching decisions, show track info on labels, save tracks.csv",
+    )
     # Check input arguments
     if len(sys.argv) == 1:
         parser.print_help(sys.stderr)
@@ -548,9 +665,15 @@ def parse_args():
     global no_display
     global silent
     global file_loop
+    global realtime
+    global output_path
+    global debug_mode
+    debug_mode = args.debug
     no_display = args.no_display
     silent = args.silent
     file_loop = args.file_loop
+    realtime = args.realtime
+    output_path = args.output
 
     if config and not pgie or pgie and not config:
         sys.stderr.write ("\nEither pgie or configfile is missing. Please specify both! Exiting...\n\n\n\n")
