@@ -159,7 +159,8 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
 
                 emb = get_embedding(obj_meta)
                 if emb is not None:
-                    gid = gid_manager.update(cam, track_id, emb, now)
+                    gid = gid_manager.update(cam, track_id, emb, now,
+                                             box_height=obj_meta.rect_params.height)
                 else:
                     gid = gid_manager.get_gid(cam, track_id)
 
@@ -575,6 +576,14 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     if csv_file:
         csv_file.close()
     pipeline.set_state(Gst.State.NULL)
+    
+    def gsim(a, b):
+        g = gid_manager.gallery
+        if a in g and b in g:
+            return f"{float(np.dot(g[a]['emb'], g[b]['emb'])):.2f}"
+        return "n/a"
+    for a, b in [(1, 8), (1, 20), (8, 20)]:
+        print(f"similarity G{a}-G{b}: {gsim(a, b)}")
 
 def parse_args():
 
