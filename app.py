@@ -66,6 +66,8 @@ GST_CAPS_FEATURES_NVMM="memory:NVMM"
 OSD_PROCESS_MODE= 0
 OSD_DISPLAY_TEXT= 1
 pgie_classes_str= ["Vehicle", "TwoWheeler", "Person","RoadSign"]
+MUX_W, MUX_H = 1920, 1080
+EDGE = 10   # pixelsf
 
 # pgie_src_pad_buffer_probe  will extract metadata received on tiler sink pad
 # and update params for drawing rectangle, object information etc.
@@ -74,7 +76,7 @@ pgie_classes_str= ["Vehicle", "TwoWheeler", "Person","RoadSign"]
 
 last_embedding = {}
 
-gid_manager = GlobalIDManager(match_threshold=0.6)
+gid_manager = GlobalIDManager()
 
 def gid_color(gid):
     """A stable, distinct color for each global ID (r, g, b in 0-1)."""
@@ -157,10 +159,13 @@ def pgie_src_pad_buffer_probe(pad,info,u_data):
                 track_id = obj_meta.object_id
                 now = frame_meta.buf_pts / 1e9   # video time in seconds
 
-                emb = get_embedding(obj_meta)
+                r = obj_meta.rect_params
+                gid_manager.seen(cam, track_id, now, (r.left, r.top, r.width, r.height))
+                cut_off = (r.left < EDGE or r.top < EDGE or
+                           r.left + r.width > MUX_W - EDGE or r.top + r.height > MUX_H - EDGE)
+                emb = None if cut_off else get_embedding(obj_meta)
                 if emb is not None:
-                    gid = gid_manager.update(cam, track_id, emb, now,
-                                             box_height=obj_meta.rect_params.height)
+                    gid = gid_manager.update(cam, track_id, emb, now, box_height=r.height)
                 else:
                     gid = gid_manager.get_gid(cam, track_id)
 
@@ -302,7 +307,12 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     gid_manager.debug = debug_mode
     csv_file = None
     if debug_mode:
-        csv_file = open("/workspace/outputs/tracks.csv", "w", newline="")
+        if output_path:
+            csv_path = output_path.rsplit(".", 1)[0] + "_tracks.csv"
+        else:
+            csv_path = "/workspace/outputs/tracks.csv"
+        print(f"Writing track log to {csv_path}\n")
+        csv_file = open(csv_path, "w", newline="")
         csv_writer = csv.writer(csv_file)
         csv_writer.writerow(["frame", "time_s", "cam", "track_id", "gid",
                              "left", "top", "width", "height", "has_embedding"])

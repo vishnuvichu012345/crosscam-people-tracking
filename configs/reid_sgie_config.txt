@@ -16,4 +16,4 @@ network-type=100
 output-tensor-meta=1
 input-object-min-width=20
 input-object-min-height=40
-interval=2
+interval=0
