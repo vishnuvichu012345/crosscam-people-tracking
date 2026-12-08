@@ -17,20 +17,26 @@ class GlobalIDManager:
 
     def __init__(self, match_threshold=0.6, min_margin=0.05, max_age_sec=600.0,
                  ema_alpha=0.9, visible_sec=0.2, min_embs=5,
-                 relink_sec=2.0, relink_dist=200.0, relink_threshold=0.4,
+                 relink_sec=2.0, relink_dist=200.0, relink_threshold=0.4, relink_margin=0.05,
+                 dup_iou=0.6, bank_size=5, new_view_sim=0.75, outlier_sim=0.4,
                  debug=False):
         self.match_threshold = match_threshold    # min similarity to call it the same person
         self.min_margin = min_margin              # best must beat runner-up by this much
         self.max_age_sec = max_age_sec            # forget people not seen for this long
-        self.ema_alpha = ema_alpha                # how slowly a stored fingerprint changes
+        self.ema_alpha = ema_alpha                # how slowly a stored view changes
         self.visible_sec = visible_sec            # a track unseen for this long is dead
         self.min_embs = min_embs                  # embeddings to collect before deciding
         self.relink_sec = relink_sec              # re-link: max gap between old end and new start
         self.relink_dist = relink_dist            # re-link: max distance in pixels (at muxer size)
         self.relink_threshold = relink_threshold  # re-link: lower appearance bar
+        self.relink_margin = relink_margin        # re-link refused if someone else looks this much better
+        self.dup_iou = dup_iou                    # overlap above this = duplicate track of one person
+        self.bank_size = bank_size                # max different views stored per person
+        self.new_view_sim = new_view_sim          # below this (but above outlier_sim) = a new view
+        self.outlier_sim = outlier_sim            # below this = bad crop, ignored
         self.debug = debug
 
-        self.gallery = {}       # gid -> {"emb", "last_seen", "last_cam", "cams"}
+        self.gallery = {}       # gid -> {"bank": [views], "last_seen", "last_cam", "cams"}
         self.track_to_gid = {}  # (cam, track_id) -> gid
         self.pending = {}       # (cam, track_id) -> embeddings collected before deciding
         self.track_seen = {}    # (cam, track_id) -> last time the track was seen
@@ -56,11 +62,22 @@ class GlobalIDManager:
         """Global ID for a track, or None if it hasn't been decided yet."""
         return self.track_to_gid.get((cam, track_id))
 
+    def similarity(self, gid_a, gid_b):
+        """Closest-view similarity between two stored people (for debugging)."""
+        if gid_a not in self.gallery or gid_b not in self.gallery:
+            return None
+        return max(float(np.dot(a, b)) for a in self.gallery[gid_a]["bank"]
+                   for b in self.gallery[gid_b]["bank"])
+
     # ---------- helpers ----------
     def _log(self, line):
         if self.debug:
             print(line)
             self.decisions.append(line)
+
+    def _sim(self, emb, p):
+        """Similarity to a person = similarity to their closest stored view."""
+        return max(float(np.dot(emb, v)) for v in p["bank"])
 
     def _forget_old(self, now):
         old = [g for g, p in self.gallery.items() if now - p["last_seen"] > self.max_age_sec]
@@ -75,7 +92,7 @@ class GlobalIDManager:
     def _new_person(self, emb, cam, now):
         gid = self.next_gid
         self.next_gid += 1
-        self.gallery[gid] = {"emb": emb.copy(), "last_seen": now, "last_cam": cam, "cams": {cam}}
+        self.gallery[gid] = {"bank": [emb.copy()], "last_seen": now, "last_cam": cam, "cams": {cam}}
         return gid
 
     def _busy(self, cam, key, now):
@@ -88,8 +105,8 @@ class GlobalIDManager:
             if now - self.track_seen.get((c, t), -1e9) >= self.visible_sec:
                 continue                    # that track is dead
             other = self.track_box.get((c, t))
-            if my_box and other and _iou(my_box, other) > 0.3:
-                continue                    # same spot: a duplicate track of this same person
+            if my_box and other and _iou(my_box, other) > self.dup_iou:
+                continue                    # almost the same box: a duplicate track of this person
             busy.add(g)
         return busy
 
@@ -109,7 +126,7 @@ class GlobalIDManager:
                 continue
             if np.hypot(end[0] - x0, end[1] - y0) > self.relink_dist:
                 continue
-            s = float(np.dot(emb, self.gallery[g]["emb"]))
+            s = self._sim(emb, self.gallery[g])
             if s >= best_s:
                 best_g, best_s = g, s
         return best_g, best_s
@@ -119,15 +136,22 @@ class GlobalIDManager:
         """Call with a normalized embedding. Returns the global ID, or None while still collecting."""
         key = (cam, track_id)
 
-        # 1. Known track: refine the stored fingerprint (big, clear crops count more)
+        # 1. Known track: refine the closest stored view, or store a genuinely new view
         if key in self.track_to_gid:
             gid = self.track_to_gid[key]
             p = self.gallery[gid]
-            quality = 1.0 if box_height is None else min(1.0, box_height / 200.0)
-            w = (1 - self.ema_alpha) * quality
-            avg = (1 - w) * p["emb"] + w * emb
-            p["emb"] = avg / (np.linalg.norm(avg) + 1e-6)
             p["last_seen"], p["last_cam"] = now, cam
+            quality = 1.0 if box_height is None else min(1.0, box_height / 200.0)
+            sims = [float(np.dot(emb, v)) for v in p["bank"]]
+            i = int(np.argmax(sims))
+            if sims[i] < self.outlier_sim:
+                return gid                  # bad crop (probably covered by someone): ignore it
+            if sims[i] < self.new_view_sim and quality >= 0.5 and len(p["bank"]) < self.bank_size:
+                p["bank"].append(emb.copy())   # a new kind of view, e.g. the back side
+            else:
+                w = (1 - self.ema_alpha) * quality
+                avg = (1 - w) * p["bank"][i] + w * emb
+                p["bank"][i] = avg / (np.linalg.norm(avg) + 1e-6)
             return gid
 
         # 2. New track: collect a few embeddings, then decide on their average
@@ -142,24 +166,31 @@ class GlobalIDManager:
         self._forget_old(now)
         busy = self._busy(cam, key, now)
 
-        # 3. Re-link a track that just broke at the same spot
-        g, s = self._relink(cam, key, emb, busy)
-        if g is not None:
-            p = self.gallery[g]
-            p["last_seen"], p["last_cam"] = now, cam
-            self.track_to_gid[key] = g
-            self._log(f"[t={now:6.1f}s] Cam{cam} T{track_id} -> RELINK G{g}"
-                      f"   sim {s:.2f}  (old track ended nearby)")
-            return g
-
-        # 4. Compare with everyone else
         candidates, skipped = [], []
         for gid, p in self.gallery.items():
             if gid in busy:
                 skipped.append(gid)
                 continue
-            candidates.append((float(np.dot(emb, p["emb"])), gid))
+            candidates.append((self._sim(emb, p), gid))
         candidates.sort(reverse=True)
+
+        # 3. Re-link a track that just broke at the same spot,
+        #    unless the new track clearly looks more like someone else
+        g, s = self._relink(cam, key, emb, busy)
+        if g is not None:
+            others = [(s2, g2) for s2, g2 in candidates if g2 != g]
+            best_other, other_gid = others[0] if others else (-1.0, None)
+            if s >= best_other - self.relink_margin:
+                p = self.gallery[g]
+                p["last_seen"], p["last_cam"] = now, cam
+                self.track_to_gid[key] = g
+                self._log(f"[t={now:6.1f}s] Cam{cam} T{track_id} -> RELINK G{g}"
+                          f"   sim {s:.2f}  (old track ended nearby)")
+                return g
+            self._log(f"[t={now:6.1f}s] Cam{cam} T{track_id}    relink to G{g} refused:"
+                      f" looks more like G{other_gid} ({best_other:.2f} vs {s:.2f})")
+
+        # 4. Normal matching against everyone not busy
         best_sim, best_gid = candidates[0] if candidates else (-1.0, None)
         second_sim = candidates[1][0] if len(candidates) > 1 else -1.0
 

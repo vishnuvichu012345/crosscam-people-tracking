@@ -592,8 +592,9 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
         if a in g and b in g:
             return f"{float(np.dot(g[a]['emb'], g[b]['emb'])):.2f}"
         return "n/a"
-    for a, b in [(1, 8), (1, 20), (8, 20)]:
-        print(f"similarity G{a}-G{b}: {gsim(a, b)}")
+    for a, b in [(13, 23), (23, 24)]:
+        s = gid_manager.similarity(a, b)
+        print(f"similarity G{a}-G{b}: " + (f"{s:.2f}" if s is not None else "n/a"))
 
 def parse_args():
 
