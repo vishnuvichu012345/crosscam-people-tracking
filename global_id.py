@@ -15,9 +15,9 @@ def _iou(a, b):
 class GlobalIDManager:
     """Assigns the same global ID to the same person across cameras using ReID embeddings."""
 
-    def __init__(self, match_threshold=0.6, min_margin=0.05, max_age_sec=600.0,
-                 ema_alpha=0.9, visible_sec=0.2, min_embs=5,
-                 relink_sec=2.0, relink_dist=200.0, relink_threshold=0.4, relink_margin=0.05,
+    def __init__(self, match_threshold=0.7, min_margin=0.08, max_age_sec=600.0,
+                 ema_alpha=0.9, visible_sec=0.2, min_embs=5,frame_w=1920, frame_h=1080, edge_margin=40,
+                 relink_sec=2.0, relink_dist=200.0, relink_threshold=0.7, relink_margin=0.05,
                  dup_iou=0.6, bank_size=5, new_view_sim=0.75, outlier_sim=0.4,
                  debug=False):
         self.match_threshold = match_threshold    # min similarity to call it the same person
@@ -35,6 +35,8 @@ class GlobalIDManager:
         self.new_view_sim = new_view_sim          # below this (but above outlier_sim) = a new view
         self.outlier_sim = outlier_sim            # below this = bad crop, ignored
         self.debug = debug
+        self.frame_w, self.frame_h = frame_w, frame_h   # muxer resolution
+        self.edge_margin = edge_margin                  # a box this close to the border counts as "at the edge"
 
         self.gallery = {}       # gid -> {"bank": [views], "last_seen", "last_cam", "cams"}
         self.track_to_gid = {}  # (cam, track_id) -> gid
@@ -126,10 +128,18 @@ class GlobalIDManager:
                 continue
             if np.hypot(end[0] - x0, end[1] - y0) > self.relink_dist:
                 continue
+            last_box = self.track_box.get((c, t))
+            if last_box is not None and self._at_edge(last_box):
+                continue    # the old track left the frame: someone entering there isn't a "break"
             s = self._sim(emb, self.gallery[g])
             if s >= best_s:
                 best_g, best_s = g, s
         return best_g, best_s
+    
+    def _at_edge(self, box):
+        l, t, w, h = box
+        m = self.edge_margin
+        return l < m or t < m or l + w > self.frame_w - m or t + h > self.frame_h - m
 
     # ---------- main entry ----------
     def update(self, cam, track_id, emb, now, box_height=None):

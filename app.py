@@ -71,7 +71,7 @@ EDGE = 10   # pixelsf
 
 # pgie_src_pad_buffer_probe  will extract metadata received on tiler sink pad
 # and update params for drawing rectangle, object information etc.
-
+reid_config = "configs/reid_sgie_config.txt"
 
 
 last_embedding = {}
@@ -305,6 +305,10 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     perf_data = PERF_DATA(len(args))
     global csv_writer
     gid_manager.debug = debug_mode
+    print(f"GlobalID settings: match={gid_manager.match_threshold} margin={gid_manager.min_margin} "
+          f"relink={gid_manager.relink_threshold} "
+          f"edge={getattr(gid_manager, 'edge_margin', 'MISSING')} "
+          f"frame={getattr(gid_manager, 'frame_w', '?')}x{getattr(gid_manager, 'frame_h', '?')}\n")
     csv_file = None
     if debug_mode:
         if output_path:
@@ -390,7 +394,7 @@ def main(args, requested_pgie=None, config=None, disable_probe=False):
     sgie = Gst.ElementFactory.make("nvinfer", "reid-inference")
     if not sgie:
         sys.stderr.write(" Unable to create reid sgie \n")
-    sgie.set_property('config-file-path', "configs/reid_sgie_config.txt")
+    sgie.set_property('config-file-path', reid_config)
 
     if not pgie:
         sys.stderr.write(" Unable to create pgie :  %s\n" % requested_pgie)
@@ -672,6 +676,12 @@ def parse_args():
         default=False,
         help="Print matching decisions, show track info on labels, save tracks.csv",
     )
+    
+    parser.add_argument(
+        "--reid-config",
+        default="configs/reid_sgie_config.txt",
+        help="ReID model config (e.g. configs/reid_swin_sgie_config.txt)",
+    )
     # Check input arguments
     if len(sys.argv) == 1:
         parser.print_help(sys.stderr)
@@ -688,6 +698,8 @@ def parse_args():
     global realtime
     global output_path
     global debug_mode
+    global reid_config
+    reid_config = args.reid_config
     debug_mode = args.debug
     no_display = args.no_display
     silent = args.silent
